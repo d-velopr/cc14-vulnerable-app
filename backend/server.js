@@ -12,12 +12,19 @@ require('dotenv').config();
 const app = express();
 const PORT = process.env.PORT || 5001;
 
+// VULN: A02:2025 - Security Misconfiguration
 // Disable ETag generation to prevent If-None-Match headers
 app.set('etag', false);
+app.use((req, res, next) => {
+  res.setHeader('X-Powered-By', 'Express 4.18');           // leaks tech stack
+  res.setHeader('Server', 'ClaimManager/1.0');             // extra info leak
+  next();
+});
+
+// VULN: A03:2025 Software Supply Chain Failures
+// Using known vulnerable version: jsonwebtoken@8.5.1 (has CVEs)
 
 // Database setup
-// Use absolute path or path relative to app directory
-// In Docker: /app/database, locally: ../database
 const dbPath = process.env.DB_PATH || path.join(__dirname, '../database/claim_manager.db');
 // Ensure database directory exists
 const dbDir = path.dirname(dbPath);
@@ -33,19 +40,34 @@ const db = new sqlite3.Database(dbPath, (err) => {
   }
 });
 
-// JWT Secret (insecure for workshop purposes)
+// VULN: A04:2025 Cryptographic Failures
+// VULN: A07:2025 Authentication Failures
+// VULN: A08:2025 Software and Data Integrity Failures
+// Weak static secret, no rotation, short expiration possible, weak password check
 const JWT_SECRET = 'insecure-workshop-secret-key';
+
+// VULN: A08:2025 - No JWT algorithm enforcement
+const vulnerableJwtVerify = (token, secret) => {
+  try {
+    // VULNERABLE: Doesn't verify the algorithm used to sign the token
+    // Attackers can forge tokens with alg: "none"
+    return jwt.verify(token, secret);
+  } catch (error) {
+    throw error;
+  }
+};
 
 // Middleware
 app.use(cors({
   origin: true, // Allow all origins for development
   credentials: true // Allow cookies
 }));
-// Support both JSON and form-encoded requests (for CSRF demonstration)
-app.use(express.json()); // Parse JSON bodies
-app.use(express.urlencoded({ extended: true })); // Parse form-encoded bodies
+// Support both JSON and form-encoded requests (CSRF demonstration)
+app.use(express.json()); // Parse JSON
+app.use(express.urlencoded({ extended: true })); // Parse form-encoded
 app.use(cookieParser());
 
+// VULN: A02:2025 - No caching headers are actually good here, but verbose error handling below leaks info
 // Disable caching for workshop demo (prevents 304 Not Modified responses)
 app.use((req, res, next) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
@@ -71,14 +93,14 @@ const authenticateToken = (req, res, next) => {
   }
 };
 
+// VULN: A01:2025 Broken Access Control
 // Admin check middleware (intentionally broken for workshop)
 const requireAdmin = (req, res, next) => {
-  // BROKEN: This should check req.user.role === 'admin' but doesn't
   // This allows any authenticated user to access admin functions
   if (!req.user) {
     return res.status(401).json({ error: 'Authentication required' });
   }
-  next(); // Always allow if authenticated - BROKEN ACCESS CONTROL
+  next();
 };
 
 // Basic route
@@ -99,7 +121,13 @@ app.get('/health', (req, res) => {
     status: 'OK', 
     timestamp: new Date().toISOString(),
     database: 'SQLite',
-    uptime: process.uptime()
+    uptime: process.uptime(),
+    // VULN: A08:2025 - Integrity check demo
+    integrity_checks: {
+      jwt_algorithm_enforcement: false,
+      dependency_vulnerability_scanning: false,
+      file_checksums: false
+    }
   });
 });
 
@@ -108,7 +136,7 @@ app.get('/api/test', (req, res) => {
   res.json({ message: 'API is working correctly!' });
 });
 
-// Authentication endpoints
+// Authentication endpoints (with vulnerabilities)
 app.post('/api/login', (req, res) => {
   const { username, password } = req.body;
   
@@ -125,8 +153,8 @@ app.post('/api/login', (req, res) => {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
-    // For workshop purposes, we'll use a simple password check
-    // In real app, you'd use bcrypt.compare(password, user.password_hash)
+    // VULN: A07:2025 Authentication Failures — still plain text compare
+    // In a real world app, you'd use bcrypt.compare(password, user.password_hash)
     if (password !== 'password123') {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
@@ -155,6 +183,30 @@ app.post('/api/login', (req, res) => {
       message: 'Login successful',
       user: { id: user.id, username: user.username, role: user.role }
     });
+  });
+});
+
+// VULN: A08:2025 - Demo endpoint for JWT algorithm attack
+app.post('/api/demo/jwt-alg-none', (req, res) => {
+  // * Show how alg:none attack works
+  res.json({
+    workshop_note: 'JWT Algorithm None Attack Demo',
+    vulnerability: 'A08:2025 Software and Data Integrity Failures',
+    description: 'This API uses jsonwebtoken without algorithm enforcement',
+    attack_scenario: 'Attackers can create tokens with alg:"none" and bypass signature verification',
+    mitigation: 'Always specify algorithms: jwt.verify(token, secret, { algorithms: [\"HS256\"] })'
+  });
+});
+
+// VULN: A05:2025 Injection (made worse on purpose)
+// Raw concatenation instead of parameterized query
+app.get('/api/search', authenticateToken, (req, res) => {
+  const term = req.query.q || '';
+  // VULN: classic SQL injection — *DO NOT DO THIS*
+  const sql = `SELECT * FROM claims WHERE title LIKE '%${term}%' OR description LIKE '%${term}%'`;
+  db.all(sql, [], (err, rows) => {
+    if (err) return res.status(500).json({ error: err.message });
+    res.json(rows);
   });
 });
 
@@ -187,11 +239,10 @@ app.get('/api/claims', authenticateToken, (req, res) => {
   });
 });1
 
-// VULNERABLE: Broken Access Control - allows any user to see any claim
+// // VULN: A01:2025 - Broken Access Control (allows any user to see any claim - IDOR)
 app.get('/api/claims/:id', authenticateToken, (req, res) => {
   const claimId = req.params.id;
   
-  // BROKEN: Should check if user owns the claim or is admin
   // This allows any authenticated user to see any claim
   db.get('SELECT c.*, u.username as owner_name FROM claims c LEFT JOIN users u ON c.user_id = u.id WHERE c.id = ?', [claimId], (err, row) => {
     if (err) {
@@ -227,7 +278,8 @@ app.post('/api/claims', authenticateToken, (req, res) => {
   });
 });
 
-// VULNERABLE: Stored XSS - allows malicious scripts in claim descriptions
+// VULN: A05:2025 Injection + Stored XSS (allows malicious scripts in claim descriptions)
+// description can contain <script>alert(1)</script>
 app.put('/api/claims/:id', authenticateToken, (req, res) => {
   const claimId = req.params.id;
   const { title, description, amount, category } = req.body;
@@ -247,9 +299,23 @@ app.put('/api/claims/:id', authenticateToken, (req, res) => {
   });
 });
 
+// VULN: A10:2025 Mishandling of Exceptional Conditions
+// Leaks stack traces / DB paths / versions in errors
+app.use((err, req, res, next) => {
+  console.error(err.stack); // logs full stack
+  res.status(500).json({
+    error: 'Internal Server Error',
+    details: err.message,          // leaks info
+    stack: process.env.NODE_ENV === 'development' ? err.stack : undefined
+  });
+});
+
+// VULN: A09:2025 Security Logging & Monitoring Failures
+// No alert-worthy events (failed logins, privilege escalation attempts, etc.)
+
 // Admin endpoints with broken authorization
 app.get('/api/admin/users', authenticateToken, requireAdmin, (req, res) => {
-  // This endpoint is accessible to any authenticated user due to broken requireAdmin
+  // requireAdmin BROKEN : Accessible to any authenticated user
   db.all('SELECT id, username, email, role, created_at FROM users', [], (err, rows) => {
     if (err) {
       return res.status(500).json({ error: err.message });
@@ -259,7 +325,7 @@ app.get('/api/admin/users', authenticateToken, requireAdmin, (req, res) => {
 });
 
 app.get('/api/admin/all-claims', authenticateToken, requireAdmin, (req, res) => {
-  // This endpoint is accessible to any authenticated user due to broken requireAdmin
+  // requireAdmin BROKEN : Accessible to any authenticated user
   const query = 'SELECT c.*, u.username as owner_name FROM claims c LEFT JOIN users u ON c.user_id = u.id ORDER BY c.created_at DESC';
   db.all(query, [], (err, rows) => {
     if (err) {
@@ -269,7 +335,7 @@ app.get('/api/admin/all-claims', authenticateToken, requireAdmin, (req, res) => 
   });
 });
 
-// VULNERABLE: Admin can delete any claim without proper authorization check
+// VULNERABLE: Admin can delete any claim without proper auth check
 app.delete('/api/admin/claims/:id', authenticateToken, requireAdmin, (req, res) => {
   const claimId = req.params.id;
   
@@ -285,6 +351,18 @@ app.delete('/api/admin/claims/:id', authenticateToken, requireAdmin, (req, res) 
     res.json({ message: 'Claim deleted successfully' });
   });
 });
+
+/*
+// VULN: A03:2025 Software Supply Chain Failures
+// Would live in package.json + node_modules
+// e.g. old vulnerable version: "jsonwebtoken": "8.5.1" (known vulns)
+// or compromised dependency via typo-squatting / malware in transitive deps
+
+// VULN: A08:2025 Software and Data Integrity Failures
+// No signature verification on JWT (alg:none possible if misconfigured lib)
+// No checksum on uploaded files (if you add file upload later)
+// No integrity check on auto-updates / CI artifacts
+*/
 
 // Graceful shutdown
 process.on('SIGINT', () => {
